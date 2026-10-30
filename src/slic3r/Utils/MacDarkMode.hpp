@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+class wxMenuItem;
 
 namespace Slic3r {
 namespace GUI {
@@ -32,6 +33,7 @@ void pause_window_animations_while_screens_sleep();
 void initGestures(void * view,  wxEvtHandler * handler);
 void openFolderForFile(wxString const & file);
 void StaticGroup_layoutBadge(void * group, void * badge);
+void menu_item_show_image_in_title(wxMenuItem * item);
 #endif
 
 
