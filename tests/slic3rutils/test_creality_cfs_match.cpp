@@ -6,11 +6,13 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include "slic3r/Utils/CrealityHostDiscovery.hpp"
 
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "slic3r/Utils/CrealityCfs.hpp"
+#include "slic3r/Utils/CrealityPrint.hpp"
 #include "slic3r/Utils/CrealityPrintAgent.hpp"
 
 using namespace Slic3r;
@@ -642,4 +644,28 @@ TEST_CASE("The notice on a printer's screen comes from its status report", "[CFS
     CHECK(CrealityPrintAgent::printer_notice(R"({"err":{"errcode":0,"key":0}})") == 0);
     CHECK(CrealityPrintAgent::printer_notice(R"({"nozzleTemp":"26"})") == -1);
     CHECK(CrealityPrintAgent::printer_notice("") == -1);
+}
+
+TEST_CASE("A discovered printer is named after its model", "[CFS][Creality]")
+{
+    const std::string service = "_Creality-18148428035E67._udp.local.";
+    CHECK(CrealityHostDiscovery::host_label(service, "K1C") == "K1C-5E67");
+    CHECK(CrealityHostDiscovery::host_label(service, "") == "Creality-5E67");
+    CHECK(CrealityHostDiscovery::host_label("_printer._udp.local.", "K1C").empty());
+}
+
+TEST_CASE("Moonraker is tried on its own port when the address names none", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::moonraker_base_url("http://192.168.1.5") == "http://192.168.1.5:7125");
+    CHECK(CrealityPrintAgent::moonraker_base_url("http://192.168.1.5/") == "http://192.168.1.5:7125");
+    CHECK(CrealityPrintAgent::moonraker_base_url("http://192.168.1.5:7125").empty());
+    CHECK(CrealityPrintAgent::moonraker_base_url("http://192.168.1.5:4408").empty());
+}
+
+TEST_CASE("The printer's web server is reached whichever address was saved", "[CFS][Creality]")
+{
+    CHECK(CrealityPrint::web_host("192.168.1.5:7125") == "192.168.1.5");
+    CHECK(CrealityPrint::web_host("http://192.168.1.5:7125/") == "http://192.168.1.5");
+    CHECK(CrealityPrint::web_host("http://192.168.1.5/") == "http://192.168.1.5");
+    CHECK(CrealityPrint::web_host("192.168.1.5:8080") == "192.168.1.5:8080");
 }
