@@ -163,11 +163,15 @@ bool TabButtonsListCtrl::InsertPage(size_t n, const wxString &text, bool bSelect
 void TabButtonsListCtrl::RemovePage(size_t n)
 {
     if (n >= m_pageButtons.size()) return;
+    if (m_selection == static_cast<int>(n))
+        m_selection = -1;
+    else if (m_selection > static_cast<int>(n))
+        --m_selection;
     TabButton *btn = m_pageButtons[n];
     m_pageButtons.erase(m_pageButtons.begin() + n);
     m_buttons_sizer->Remove(n);
     m_buttons_sizer->SetRows(m_pageButtons.size() + 1);
-    btn->Reparent(nullptr);
+    // Destroyed as a child of this list: Reparent(nullptr) crashes on macOS.
     btn->Destroy();
     m_sizer->Layout();
 }
