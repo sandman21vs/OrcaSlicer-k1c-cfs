@@ -8,10 +8,13 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Slic3r {
@@ -65,7 +68,7 @@ public:
     };
 
     explicit CrealityPrintAgent(std::string log_dir);
-    ~CrealityPrintAgent() override = default;
+    ~CrealityPrintAgent() override;
 
     static AgentInfo get_agent_info_static();
     AgentInfo        get_agent_info() override { return get_agent_info_static(); }
@@ -127,6 +130,22 @@ public:
     // Moonraker's /printer/gcode/script (which answers 501).
     bool print_uploaded_file(const PrintParams& params, const std::string& filename) override;
 
+    // The notice number in a printer status report (see CrealityPrint::query_printer_status()), 0
+    // when its screen shows none and -1 for a reply that does not say.
+    static int printer_notice(const std::string& response);
+
+
+    // The humidity level of a box, from 1 to 5 with 5 the driest, in the bands of Bambu's percentage AMS.
+    static int humidity_level(double percent);
+    // The AMS fields for the temperature and humidity of each CFS box in a boxsInfo reply, numbered
+    // like parse_cfs_response() numbers the boxes. A sensor that reads no humidity adds none.
+    static std::vector<nlohmann::json> box_climates(const std::string& response);
+
+    // The message of a line the printer writes to its G-code console when something fails, as
+    // shown on its screen, or an empty string for any other line. Stock macros call a command
+    // rooted firmware lacks on every print, so "Unknown command" (key61) is left out.
+    static std::string printer_error_text(const std::string& line);
+
     // Parse the boxsInfo JSON returned by CrealityPrint::query_boxes_info() into
     // a flat list of loaded slots, plus the count of CFS boxes the printer reports.
     static bool parse_cfs_response(const std::string&    response,
@@ -182,13 +201,23 @@ public:
 
 protected:
     void on_printer_connected(const std::string& dev_id) override;
+    int  disconnect_printer() override;
+    void add_ams_unit_status(int ams_id, nlohmann::json& ams_unit) const override;
     void add_status_objects(const std::set<std::string>& available, std::set<std::string>& subscribe) const override;
     void on_status_update(const std::string& dev_id, const nlohmann::json& updates) override;
+    void on_gcode_response(const std::string& dev_id, const std::string& line) override;
     void add_print_status(const nlohmann::json& status, nlohmann::json& print) const override;
 
 private:
     // Tells the device page which slot feeds the toolhead.
     void report_loaded_slot(int loaded_slot);
+    // Shows `message` on the device page's print progress, or clears it when empty.
+    void report_printer_message(std::string message);
+    // Shows notice `key` on the print progress, or clears notice `previous_key` when `key` is 0.
+    void report_printer_notice(int key, int previous_key);
+    // Until the agent is destroyed, asks a K1-family printer for the notice on its screen. Moonraker
+    // does not carry those notices, and port 9999 is only read when something asks it.
+    void watch_printers();
     // Tells the device page how the box reads tags, from a boxConfig answer.
     void report_box_config(const std::string& response);
     int  set_cfs_slot(const nlohmann::json& print_cmd);
@@ -200,6 +229,15 @@ private:
     std::map<std::string, std::string> seen_box_fields;
     // The printer's material library, kept once a slot has needed it. Touched only on the main thread.
     std::string material_library;
+    // What the last slot read found for each box, in AMS order.
+    std::vector<nlohmann::json> box_climate;
+
+    std::thread             watch_thread;
+    std::mutex              watch_mutex;
+    std::condition_variable watch_wake;
+    bool                    watch_stop = false;
+    std::string             notice_ip;  // Empty while no printer is connected
+    std::string             notice_api_key;
 };
 
 } // namespace Slic3r

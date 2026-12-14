@@ -11,6 +11,7 @@
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI.hpp"
+#include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
@@ -31,11 +32,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <string>
 #include <thread>
@@ -283,6 +287,17 @@ std::string CrealityPrintAgent::match_filament_preset(const PresetCollection& fi
     return matches.front().preset->filament_id;
 }
 
+CrealityPrintAgent::~CrealityPrintAgent()
+{
+    {
+        std::lock_guard<std::mutex> lock(watch_mutex);
+        watch_stop = true;
+    }
+    watch_wake.notify_all();
+    if (watch_thread.joinable())
+        watch_thread.join();
+}
+
 CrealityPrintAgent::CrealityPrintAgent(std::string log_dir)
     : MoonrakerPrinterAgent(std::move(log_dir))
 {
@@ -527,13 +542,18 @@ bool CrealityPrintAgent::box_update_changes_slots(const json& box_update, std::m
     };
 
     // The box also streams its temperature, humidity and feed wheel, which change all the time and
-    // leave the slots as they are.
+    // leave the slots as they are. The humidity shown beside them is read again with each new level.
     if (box_update.contains("same_material"))
         note("same_material", box_update["same_material"].dump());
     for (int box_num = 1; box_num <= 4; ++box_num) {
         const std::string key = "T" + std::to_string(box_num);
-        if (box_update.contains(key) && box_update[key].is_object() && box_update[key].contains("filament"))
-            note(key + ".filament", box_update[key]["filament"].dump());
+        if (!box_update.contains(key) || !box_update[key].is_object())
+            continue;
+        const json& box = box_update[key];
+        if (box.contains("filament"))
+            note(key + ".filament", box["filament"].dump());
+        if (const double humidity = json_number(box, "dry_and_humidity"); humidity > 0.)
+            note(key + ".humidity_level", std::to_string(humidity_level(humidity)));
     }
     return changed;
 }
@@ -550,6 +570,10 @@ void CrealityPrintAgent::on_status_update(const std::string& dev_id, const json&
     // without this app asking, so the slots are read again whenever the box reports it.
     if (updates.contains("box") && box_update_changes_slots(updates["box"], seen_box_fields))
         fetch_filament_info_on_main(dev_id);
+
+    // Printing again means the printer got past whatever it complained about.
+    if (updates.contains("print_stats") && updates["print_stats"].is_object() && updates["print_stats"].value("state", "") == "printing")
+        report_printer_message({});
 }
 
 void CrealityPrintAgent::add_print_status(const json& status, json& print) const
@@ -590,6 +614,123 @@ json CrealityPrintAgent::box_config_fields(const json& print_cmd)
     return fields;
 }
 
+int CrealityPrintAgent::humidity_level(double percent)
+{
+    return percent < 20. ? 5 : percent < 40. ? 4 : percent < 60. ? 3 : percent < 80. ? 2 : 1;
+}
+
+std::vector<json> CrealityPrintAgent::box_climates(const std::string& response)
+{
+    std::vector<json> climates;
+    const json        reply = json::parse(response, nullptr, false);
+    if (!reply.is_object() || !reply.contains("boxsInfo") || !reply["boxsInfo"].contains("materialBoxs"))
+        return climates;
+
+    for (const json& box : reply["boxsInfo"]["materialBoxs"]) {
+        if (safe_json_int(box, "state") != 1 || safe_json_int(box, "type") != 0)
+            continue; // what parse_cfs_response() does not count as a CFS
+
+        json climate = json::object();
+        if (const double humidity = json_number(box, "humidity"); humidity > 0.) {
+            climate["humidity"]     = std::to_string(humidity_level(humidity));
+            climate["humidity_raw"] = std::to_string(std::lround(humidity));
+        }
+        if (box.contains("temp"))
+            climate["temp"] = std::to_string(json_number(box, "temp"));
+        climates.push_back(std::move(climate));
+    }
+    return climates;
+}
+
+void CrealityPrintAgent::add_ams_unit_status(int ams_id, json& ams_unit) const
+{
+    if (ams_id >= 0 && ams_id < static_cast<int>(box_climate.size()))
+        ams_unit.update(box_climate[ams_id]);
+}
+
+std::string CrealityPrintAgent::printer_error_text(const std::string& line)
+{
+    if (line.rfind("!!", 0) != 0)
+        return {};
+
+    // The firmware's JSON here is not always valid ({"code":"key61, "msg":...), so it is read by pattern.
+    static const std::regex code_pattern(R"re("code"\s*:\s*"(key\d+))re");
+    static const std::regex msg_pattern(R"re("msg"\s*:\s*"([^"]*)")re");
+    std::smatch             code;
+    std::smatch             msg;
+    const bool              has_code = std::regex_search(line, code, code_pattern);
+    if (has_code && code[1] == "key61")
+        return {};
+    if (has_code && std::regex_search(line, msg, msg_pattern))
+        return code[1].str() + ": " + msg[1].str();
+
+    const size_t start = line.find_first_not_of("! ");
+    return start == std::string::npos ? std::string() : line.substr(start);
+}
+
+void CrealityPrintAgent::on_gcode_response(const std::string& /*dev_id*/, const std::string& line)
+{
+    if (std::string message = printer_error_text(line); !message.empty())
+        report_printer_message(std::move(message));
+}
+
+void CrealityPrintAgent::report_printer_message(std::string message)
+{
+    run_on_main([this, message = std::move(message)] {
+        auto*          dev_manager = GUI::wxGetApp().getDeviceManager();
+        MachineObject* obj         = dev_manager ? dev_manager->get_my_machine(device_info.dev_id) : nullptr;
+        if (obj)
+            obj->printer_message = message;
+    });
+}
+
+int CrealityPrintAgent::printer_notice(const std::string& response)
+{
+    const json status = json::parse(response, nullptr, false);
+    if (!status.is_object() || !status.contains("err") || !status["err"].is_object())
+        return -1;
+    return static_cast<int>(json_number(status["err"], "key"));
+}
+
+void CrealityPrintAgent::report_printer_notice(int key, int previous_key)
+{
+    run_on_main([this, key, previous_key] {
+        // TRN The printer's firmware numbers the notices on its touch screen. %1% is that number.
+        const auto text = [](int notice) { return GUI::format(_u8L("The printer shows notice %1% on its screen."), notice); };
+
+        auto*          dev_manager = GUI::wxGetApp().getDeviceManager();
+        MachineObject* obj         = dev_manager ? dev_manager->get_my_machine(device_info.dev_id) : nullptr;
+        if (!obj)
+            return;
+        if (key != 0)
+            obj->printer_message = text(key);
+        else if (previous_key != 0 && obj->printer_message == text(previous_key))
+            obj->printer_message.clear();
+    });
+}
+
+void CrealityPrintAgent::watch_printers()
+{
+    constexpr auto interval = std::chrono::seconds(20);
+
+    int                          shown_key = 0;
+    std::unique_lock<std::mutex> lock(watch_mutex);
+    while (!watch_stop) {
+        watch_wake.wait_for(lock, interval, [this] { return watch_stop; });
+        if (watch_stop || notice_ip.empty() || !can_command_box)
+            continue;
+
+        const auto host = make_creality_host("http://" + notice_ip, notice_api_key);
+        lock.unlock();
+        const int key = printer_notice(host->query_printer_status());
+        if (key >= 0 && key != shown_key) {
+            report_printer_notice(key, shown_key);
+            shown_key = key;
+        }
+        lock.lock();
+    }
+}
+
 void CrealityPrintAgent::report_box_config(const std::string& response)
 {
     auto*          dev_manager = GUI::wxGetApp().getDeviceManager();
@@ -617,6 +758,21 @@ void CrealityPrintAgent::on_printer_connected(const std::string& dev_id)
 {
     // The device page shows the slots, and Load and Unload need them, without a sync from the sidebar.
     fetch_filament_info_on_main(dev_id);
+
+    std::lock_guard<std::mutex> lock(watch_mutex);
+    notice_ip      = device_info.dev_ip;
+    notice_api_key = device_info.api_key;
+    if (!watch_thread.joinable() && !watch_stop)
+        watch_thread = std::thread([this] { watch_printers(); });
+}
+
+int CrealityPrintAgent::disconnect_printer()
+{
+    {
+        std::lock_guard<std::mutex> lock(watch_mutex);
+        notice_ip.clear();
+    }
+    return MoonrakerPrinterAgent::disconnect_printer();
 }
 
 bool CrealityPrintAgent::upload_gcode(const std::string& local_path,
@@ -840,6 +996,7 @@ bool CrealityPrintAgent::fetch_filament_info(std::string dev_id, FilamentSyncMod
 
     // A CFS is a four-slot box like the AMS, and the AMS view draws each spool's level, which
     // the AMS-Lite view the other Moonraker agents use does not.
+    box_climate = box_climates(info.boxes_json);
     build_ams_payload(box_count, max_slots - 1, trays, nullptr, DevAmsType::AMS);
     if (loaded_slot)
         report_loaded_slot(*loaded_slot);
