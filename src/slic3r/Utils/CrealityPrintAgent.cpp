@@ -15,6 +15,7 @@
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
@@ -41,6 +42,15 @@ namespace Slic3r {
 namespace {
 
 constexpr const char* CrealityPrintAgent_VERSION = "0.1.0";
+
+// The slot index, four per box, of a box object's slot name such as "T1C", or -1 for anything else.
+int box_slot_index(const json& name)
+{
+    const std::string text = name.is_string() ? name.get<std::string>() : "";
+    if (text.size() != 3 || text[0] != 'T' || text[1] < '1' || text[1] > '4' || text[2] < 'A' || text[2] > 'D')
+        return -1;
+    return (text[1] - '1') * 4 + (text[2] - 'A');
+}
 
 std::string to_lower(std::string s)
 {
@@ -106,7 +116,8 @@ std::unique_ptr<CrealityPrint> make_creality_host(const std::string& base_url, c
 //   can collapse a brand-specific match back to "Generic PLA" via the inherited id.
 // Requires the preset's declared filament_type to equal the spool's base type
 // (PLA/PETG/ABS/...) so we never auto-pick a PETG preset for a PLA spool.
-// Falls back to a visible system base of the same type when nothing scores.
+// Falls back to a visible system base of the same type when nothing scores, then to a system
+// preset that is not enabled.
 std::string CrealityPrintAgent::match_filament_preset(const PresetCollection& filaments,
                                                       const std::string&      vendor,
                                                       const std::string&      brand_name,
@@ -132,40 +143,44 @@ std::string CrealityPrintAgent::match_filament_preset(const PresetCollection& fi
     };
     std::vector<Match> matches;
 
-    int considered = 0;
-    for (const auto& p : filaments.get_presets()) {
-        if (!p.is_visible || !p.is_compatible) continue;
-        // Note: we deliberately do NOT filter on get_preset_base(p) == &p.
-        // K2 owners frequently keep tweaked copies of system presets
-        // (e.g. "Creality Hyper PLA @K2 (Harky)" with their per-spool PA),
-        // which are derived presets — filtering to bases-only would skip
-        // exactly the presets users care about most.
-        ++considered;
+    int        considered    = 0;
+    const auto score_presets = [&](bool visible) {
+        for (const auto& p : filaments.get_presets()) {
+            if (p.is_visible != visible || !p.is_compatible) continue;
+            if (!visible && !p.is_system) continue;
+            // Note: we deliberately do NOT filter on get_preset_base(p) == &p.
+            // K2 owners frequently keep tweaked copies of system presets
+            // (e.g. "Creality Hyper PLA @K2 (Harky)" with their per-spool PA),
+            // which are derived presets — filtering to bases-only would skip
+            // exactly the presets users care about most.
+            ++considered;
 
-        std::string preset_type;
-        if (const auto* ft = p.config.option<ConfigOptionStrings>("filament_type"))
-            if (!ft->values.empty()) preset_type = ft->values.front();
-        if (to_lower(preset_type) != type_lower) continue;
+            std::string preset_type;
+            if (const auto* ft = p.config.option<ConfigOptionStrings>("filament_type"))
+                if (!ft->values.empty()) preset_type = ft->values.front();
+            if (to_lower(preset_type) != type_lower) continue;
 
-        const std::string name_lower = to_lower(p.name);
-        int score = 0;
-        if (!brand_lower.empty() && name_lower.find(brand_lower) != std::string::npos)
-            score += 20;
-        // Profile OR name - neither alone covers both the vendor's own generics and the
-        // third party filaments shipped inside its bundle. See the header comment.
-        if (!vendor_lower.empty()
-            && ((p.vendor != nullptr && to_lower(p.vendor->name) == vendor_lower)
-                || name_lower.find(vendor_lower) != std::string::npos))
-            score += 10;
+            const std::string name_lower = to_lower(p.name);
+            int score = 0;
+            if (!brand_lower.empty() && name_lower.find(brand_lower) != std::string::npos)
+                score += 20;
+            // Profile OR name - neither alone covers both the vendor's own generics and the
+            // third party filaments shipped inside its bundle. See the header comment.
+            if (!vendor_lower.empty()
+                && ((p.vendor != nullptr && to_lower(p.vendor->name) == vendor_lower)
+                    || name_lower.find(vendor_lower) != std::string::npos))
+                score += 10;
 
-        if (score == 0) continue;
+            if (score == 0) continue;
 
-        for (const auto& w : name_words(p.name))
-            if (spool_words.count(w) == 0)
-                score -= 5;
+            for (const auto& w : name_words(p.name))
+                if (spool_words.count(w) == 0)
+                    score -= 5;
 
-        matches.push_back({&p, score, !p.is_system && !p.is_default});
-    }
+            matches.push_back({&p, score, !p.is_system && !p.is_default});
+        }
+    };
+    score_presets(/*visible=*/true);
 
     if (matches.empty()) {
         // Only a visible base of exactly this type; never sync another material to the CFS.
@@ -177,8 +192,15 @@ std::string CrealityPrintAgent::match_filament_preset(const PresetCollection& fi
             << "CrealityPrintAgent: no preset scored for spool {" << vendor << " "
             << brand_name << " (" << base_type << ")} after considering " << considered
             << " presets; falling back to generic preset id \"" << fallback << "\""
-            << (fallback_ok ? "" : " (no visible base of this type; returning empty)");
-        return fallback_ok ? fallback : std::string();
+            << (fallback_ok ? "" : " (no visible base of this type)");
+        if (fallback_ok)
+            return fallback;
+
+        // The spool's own preset may ship with the printer without being enabled, and the AMS
+        // sync finds a preset by its filament_id whether it is enabled or not.
+        score_presets(/*visible=*/false);
+        if (matches.empty())
+            return {};
     }
 
     std::sort(matches.begin(), matches.end(),
@@ -214,6 +236,9 @@ AgentInfo CrealityPrintAgent::get_agent_info_static()
 
 std::string CrealityPrintAgent::normalize_filament_type(const std::string& filament_type)
 {
+    if (boost::iends_with(filament_type, "-CF") || boost::iends_with(filament_type, "-GF"))
+        return filament_type;
+
     static const std::vector<std::string> bases = {
         "PETG", "PET", "PLA", "ABS", "ASA", "TPU", "PC", "PA", "PVA", "HIPS"
     };
@@ -346,6 +371,58 @@ std::optional<int> CrealityPrintAgent::parse_loaded_slot(const std::string& resp
             return (box_num - 1) * 4 + (filament[0] - 'A');
     }
     return loaded;
+}
+
+void CrealityPrintAgent::add_slots_from_box_object(const std::string& box_response, std::vector<CFSSlot>& slots)
+{
+    const json resp = json::parse(box_response, nullptr, false);
+    if (resp.is_discarded() || !resp.contains("result") || !resp["result"].contains("status") || !resp["result"]["status"].contains("box"))
+        return;
+
+    const json& box = resp["result"]["status"]["box"];
+    if (!box.contains("same_material") || !box["same_material"].is_array())
+        return;
+
+    for (const json& material : box["same_material"]) {
+        if (!material.is_array() || material.size() < 4 || !material[1].is_string() || !material[2].is_array() || !material[3].is_string())
+            continue;
+
+        for (const json& name : material[2]) {
+            const int index = box_slot_index(name);
+            if (index < 0 || std::any_of(slots.begin(), slots.end(), [index](const CFSSlot& s) { return s.box_id * 4 + s.slot_id == index; }))
+                continue;
+
+            // The box writes colours as a digit and RRGGBB, like port 9999 without its "#".
+            const std::string color = material[1].get<std::string>();
+            CFSSlot           slot;
+            slot.box_id        = index / 4;
+            slot.slot_id       = index % 4;
+            slot.filament_type = material[3].get<std::string>();
+            slot.material_code = material[0].is_string() ? material[0].get<std::string>() : std::string();
+            slot.color_hex     = "#" + (color.size() == 7 ? color.substr(1) : color);
+            slots.push_back(std::move(slot));
+        }
+    }
+}
+
+void CrealityPrintAgent::name_slots_from_library(const std::string& library_response, std::vector<CFSSlot>& slots)
+{
+    const json resp = json::parse(library_response, nullptr, false);
+    if (resp.is_discarded() || !resp.contains("retMaterials") || !resp["retMaterials"].is_array())
+        return;
+
+    for (CFSSlot& slot : slots) {
+        if (!slot.vendor.empty() || slot.material_code.size() != 6)
+            continue;
+        const std::string id = slot.material_code.substr(1);
+        for (const auto& entry : resp["retMaterials"]) {
+            if (!entry.is_object() || !entry.contains("base") || !entry["base"].is_object() || safe_json_string(entry["base"], "id") != id)
+                continue;
+            slot.vendor     = safe_json_string(entry["base"], "brand");
+            slot.brand_name = safe_json_string(entry["base"], "name");
+            break;
+        }
+    }
 }
 
 bool CrealityPrintAgent::box_update_changes_slots(const json& box_update, std::map<std::string, std::string>& seen)
@@ -527,9 +604,9 @@ bool CrealityPrintAgent::fetch_filament_info(std::string dev_id, FilamentSyncMod
 
     // Only a K1-family `box` object is known to take the commands Load, Unload and the slot refresh
     // send, and it alone names the slot feeding the toolhead, whichever way the slots are read.
-    const std::optional<int> loaded_slot = info.reachable && host->is_k1_family_board() ? parse_loaded_slot(query_box_object()) :
-                                                                                              std::nullopt;
-    can_command_box                      = loaded_slot.has_value();
+    const std::string        box_response = info.reachable && host->is_k1_family_board() ? query_box_object() : std::string();
+    const std::optional<int> loaded_slot  = parse_loaded_slot(box_response);
+    can_command_box                       = loaded_slot.has_value();
 
     const auto defer_to_base = [&] {
         const bool synced = MoonrakerPrinterAgent::fetch_filament_info(dev_id);
@@ -571,6 +648,13 @@ bool CrealityPrintAgent::fetch_filament_info(std::string dev_id, FilamentSyncMod
         BOOST_LOG_TRIVIAL(info)
             << "CrealityPrintAgent: no active CFS boxes, deferring to base agent";
         return defer_to_base();
+    }
+
+    add_slots_from_box_object(box_response, slots);
+    if (std::any_of(slots.begin(), slots.end(), [](const CFSSlot& s) { return s.vendor.empty() && !s.material_code.empty(); })) {
+        if (material_library.empty())
+            material_library = host->query_material_library();
+        name_slots_from_library(material_library, slots);
     }
 
     BOOST_LOG_TRIVIAL(info)

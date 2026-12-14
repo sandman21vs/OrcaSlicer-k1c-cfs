@@ -34,6 +34,7 @@ struct FilamentSpec
     const char *filament_type;
     bool        is_library = false;   // belongs to the Orca Filament Library, not the printer vendor
     bool        is_system  = true;
+    bool        is_hidden  = false;   // shipped with the printer's profiles but not enabled
 };
 
 // Load the specs into the collection, then stamp the fields the matcher reads. Done in a second
@@ -56,7 +57,7 @@ void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &spec
         it->vendor       = spec->is_library ? &library : &vendor;
         it->is_system    = spec->is_system;
         it->is_default   = false;
-        it->is_visible   = true;
+        it->is_visible   = !spec->is_hidden;
         it->is_compatible = true;
     }
 }
@@ -448,4 +449,97 @@ TEST_CASE("A K1 box update of its sensors alone leaves the slots as they are", "
     CrealityPrintAgent::box_update_changes_slots(nlohmann::json::parse(R"({"T1":{"filament":"C"}})"), seen);
     CHECK_FALSE(CrealityPrintAgent::box_update_changes_slots(
         nlohmann::json::parse(R"({"T1":{"temperature":"28","dry_and_humidity":"30","measuring_wheel":-1.5}})"), seen));
+}
+
+namespace {
+
+CrealityPrintAgent::CFSSlot cfs_slot(int box_id, int slot_id, const std::string& type, const std::string& color)
+{
+    CrealityPrintAgent::CFSSlot slot;
+    slot.box_id        = box_id;
+    slot.slot_id       = slot_id;
+    slot.filament_type = type;
+    slot.color_hex     = color;
+    return slot;
+}
+
+// A K1C reporting slots A and B, and slot D from a tag port 9999 leaves blank.
+const std::string k1c_box_response = R"({"result":{"status":{"box":{"same_material":[
+    ["101001","0FA7C0C",["T1A","T1B"],"PLA"],
+    ["106003","0611C8B",["T1D"],"PETG-CF"]]}}}})";
+
+} // namespace
+
+TEST_CASE("A slot port 9999 leaves blank is read from the box object", "[CFS][Creality]")
+{
+    std::vector<CrealityPrintAgent::CFSSlot> slots = {cfs_slot(0, 0, "PLA", "#fa7c0c"), cfs_slot(0, 1, "PLA", "#fa7c0c")};
+
+    CrealityPrintAgent::add_slots_from_box_object(k1c_box_response, slots);
+
+    REQUIRE(slots.size() == 3);
+    CHECK(slots[2].box_id == 0);
+    CHECK(slots[2].slot_id == 3);
+    CHECK(slots[2].filament_type == "PETG-CF");
+    CHECK(slots[2].color_hex == "#611C8B");
+    CHECK(slots[2].remain == -1);
+}
+
+TEST_CASE("A slot the box does not list stays empty", "[CFS][Creality]")
+{
+    // The box drops a slot from same_material as soon as its spool runs out, though its old tag
+    // stays in the slot's own fields.
+    const std::string response = GENERATE(as<std::string>{}, "", "not json", R"({"result":{"status":{"box":{}}}})",
+                                           R"({"result":{"status":{"box":{"same_material":[["bad"],["101001","0FA7C0C",["T9A",5],"PLA"]]}}}})");
+    CAPTURE(response);
+    std::vector<CrealityPrintAgent::CFSSlot> slots;
+
+    CrealityPrintAgent::add_slots_from_box_object(response, slots);
+
+    CHECK(slots.empty());
+}
+
+TEST_CASE("A fibre-filled filament keeps its whole type", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::normalize_filament_type("PETG-CF") == "PETG-CF");
+    CHECK(CrealityPrintAgent::normalize_filament_type("PA-GF") == "PA-GF");
+    CHECK(CrealityPrintAgent::normalize_filament_type("PLA Silk") == "PLA");
+    CHECK(CrealityPrintAgent::normalize_filament_type("PLA+") == "PLA");
+}
+
+TEST_CASE("A slot from the box object is named from the printer's material library", "[CFS][Creality]")
+{
+    const std::string library = R"({"retMaterials":[
+        {"base":{"id":"00014","brand":"Generic","name":"Generic PETG-CF","meterialType":"PETG-CF"}},
+        {"base":{"id":"06003","brand":"Creality","name":"Hyper PETG-CF","meterialType":"PETG-CF"}}]})";
+    std::vector<CrealityPrintAgent::CFSSlot> slots = {cfs_slot(0, 0, "PLA", "#fa7c0c")};
+    slots[0].vendor = "eSUN";
+    CrealityPrintAgent::add_slots_from_box_object(k1c_box_response, slots);
+
+    CrealityPrintAgent::name_slots_from_library(library, slots);
+
+    REQUIRE(slots.size() == 3);
+    CHECK(slots[0].vendor == "eSUN");
+    CHECK(slots[0].brand_name.empty());
+    CHECK(slots[1].vendor.empty()); // code 101001 is not in this library
+    CHECK(slots[2].vendor == "Creality");
+    CHECK(slots[2].brand_name == "Hyper PETG-CF");
+}
+
+TEST_CASE("A spool's preset is found when it ships with the printer but is not enabled", "[CFS][Creality]")
+{
+    const std::vector<FilamentSpec> specs{
+        {"Generic PLA @K1C",     "PLA-GENERIC", "PLA"},
+        {"Hyper PETG-CF @K1C",   "PETG-CF-HYPER", "PETG-CF", false, true, /*is_hidden=*/true},
+        {"Generic PETG-CF @K1C", "PETG-CF-GENERIC", "PETG-CF", false, true, /*is_hidden=*/true},
+    };
+    CHECK(match(specs, "Creality", "Hyper PETG-CF", "PETG-CF") == "PETG-CF-HYPER");
+}
+
+TEST_CASE("An enabled preset of the spool's type wins over one that is not enabled", "[CFS][Creality]")
+{
+    const std::vector<FilamentSpec> specs{
+        {"Generic PETG-CF @System", "PETG-CF-GENERIC", "PETG-CF", /*is_library=*/true},
+        {"Hyper PETG-CF @K1C",      "PETG-CF-HYPER", "PETG-CF", false, true, /*is_hidden=*/true},
+    };
+    CHECK(match(specs, "eSUN", "", "PETG-CF") == "PETG-CF-GENERIC");
 }

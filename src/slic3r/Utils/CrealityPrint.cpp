@@ -549,6 +549,26 @@ std::string CrealityPrint::query_boxes_info(bool* no_cfs) const
     }
 }
 
+std::string CrealityPrint::query_material_library() const
+{
+    try {
+        net::io_context ioc;
+        websocket::stream<beast::tcp_stream> ws{ioc};
+        ws_connect(ioc, ws, m_host, ws_settings.port, ws_settings.connect);
+
+        const auto deadline = std::chrono::steady_clock::now() + ws_settings.slots_reply;
+        beast::get_lowest_layer(ws).expires_at(deadline);
+        ws_send(ioc, ws, json{{"method", "get"}, {"params", {{"reqMaterials", 1}}}});
+        std::string result = ws_await_reply(ioc, ws, deadline, "retMaterials", [](const std::string&) { return true; });
+
+        ws_close(ioc, ws, ws_settings.close);
+        return result;
+    } catch (std::exception const& e) {
+        BOOST_LOG_TRIVIAL(error) << "CrealityPrint: Failed to query the material library: " << e.what();
+        return {};
+    }
+}
+
 // Uses a connection of its own, since the K1 SE closes its side after a reply. A failed connection is not caught: the start would
 // fail the same way, and trying again would double the wait.
 std::string CrealityPrint::query_listed_gcode(const std::string& remote_path) const
