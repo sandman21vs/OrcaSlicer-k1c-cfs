@@ -347,6 +347,7 @@ int MoonrakerPrinterAgent::connect_printer(const PrinterConnectionParams& params
         status_cache = nlohmann::json::object();
     }
     has_storage.store(false);
+    reports_filament_level.store(false);
     ws_last_emit_ms.store(0);
     ws_last_dispatch_ms.store(0);
     last_print_state.clear();
@@ -636,7 +637,7 @@ int MoonrakerPrinterAgent::set_queue_on_main_fn(QueueOnMainFn fn)
 }
 
 void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays,
-                                              const AmsTrayData* external_spool)
+                                              const AmsTrayData* external_spool, DevAmsType ams_type)
 {
 
     // Look up MachineObject via DeviceManager
@@ -688,7 +689,11 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
 
         nlohmann::json ams_unit = nlohmann::json::object();
         ams_unit["id"] = std::to_string(ams_id);
-        ams_unit["info"] = "0002";  // treat as AMS_LITE 
+        ams_unit["info"] = "000" + std::to_string(static_cast<int>(ams_type)); // low nibble: AMS model, extruder 0
+        // An AMS draws its humidity level, which otherwise defaults to the driest one with no reading behind it
+        if (ams_type == DevAmsType::AMS) {
+            ams_unit["humidity"] = "-1";
+        }
         if (const std::string name = ams_unit_name(ams_id); !name.empty()) {
             ams_unit["display_name"] = name;
         }
@@ -722,6 +727,13 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
                 if (tray->tray_info_idx.empty()) {
                     tray_json["tray_slot_placeholder"] = "1";
                 }
+
+                // Leaving the key out makes the parser store -1, which the AMS views
+                // read as "level unknown". Writing 0 would claim an empty spool.
+                if (tray->remain >= 0) {
+                    tray_json["remain"] = tray->remain;
+                    tray_json["remain_measured"] = true;
+                }
             } else {
                 tray_json["tray_info_idx"] = "";
                 tray_json["tray_type"] = "";
@@ -744,6 +756,12 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
     ams_json["ams"] = ams_array;
     ams_json["ams_exist_bits"] = ams_exist_ss.str();
     ams_json["tray_exist_bits"] = tray_exist_ss.str();
+
+    // Gates every remaining-filament display in the AMS views. Only claim the printer
+    // measures a level when at least one slot actually reported one.
+    const bool has_level = std::any_of(trays.begin(), trays.end(), [](const AmsTrayData& t) { return t.remain >= 0; });
+    ams_json["calibrate_remain_flag"] = has_level;
+    reports_filament_level.store(has_level);
 
     // Wrap in the expected structure for ParseV1_0
     nlohmann::json print_json = nlohmann::json::object();
@@ -924,7 +942,7 @@ std::string MoonrakerPrinterAgent::map_filament_type_to_generic_id(const std::st
     return UNKNOWN_FILAMENT_ID;
 }
 
-bool MoonrakerPrinterAgent::fetch_creality_cfs_data(std::vector<AmsTrayData>& trays, int& max_lane_index)
+std::string MoonrakerPrinterAgent::query_box_object() const
 {
     const std::string url = join_url(device_info.base_url, "/printer/objects/query?box");
     std::string response_body;
@@ -937,7 +955,12 @@ bool MoonrakerPrinterAgent::fetch_creality_cfs_data(std::vector<AmsTrayData>& tr
                 response_body = std::move(body);
         })
         .perform_sync();
+    return response_body;
+}
 
+bool MoonrakerPrinterAgent::fetch_creality_cfs_data(std::vector<AmsTrayData>& trays, int& max_lane_index)
+{
+    const std::string response_body = query_box_object();
     std::vector<CrealityCfsSlot> slots;
     if (response_body.empty() || !parse_creality_cfs_response(response_body, slots) || slots.empty())
         return false;
@@ -1499,7 +1522,7 @@ bool MoonrakerPrinterAgent::query_printer_status(const std::string&           ba
 }
 
 void MoonrakerPrinterAgent::send_gcode_async(const std::string& dev_id, const std::string& gcode,
-                                             std::function<void(bool)> on_result) const
+                                             std::function<void(bool)> on_result, long timeout_max_s) const
 {
     (void) dev_id;
     const std::string base_url = device_info.base_url;
@@ -1511,7 +1534,7 @@ void MoonrakerPrinterAgent::send_gcode_async(const std::string& dev_id, const st
     http.header("Content-Type", "application/json")
         .set_post_body(nlohmann::json{{"script", gcode}}.dump())
         .timeout_connect(5)
-        .timeout_max(10)
+        .timeout_max(timeout_max_s)
         .on_complete([on_result](std::string body, unsigned status_code) {
             (void) body;
             const bool success = status_code == 200;
@@ -2265,7 +2288,7 @@ nlohmann::json MoonrakerPrinterAgent::build_print_payload_locked() const
     payload["print"]["print_error"]         = 0;
 
     // Map homed axes to bit field: X=bit0, Y=bit1, Z=bit2
-    // WARNING: Apart from the storage state below, this clears the support flags (bit 3+)
+    // WARNING: Apart from the storage state and the filament level below, this clears the support flags (bit 3+)
     // Bit 3 = 220V voltage, bit 4 = auto recovery, etc.
     // This is acceptable for Moonraker (no AMS, different feature set)
     // Every push sets the storage state twice, from "sdcard" and then from home_flag bits 8-9,
@@ -2274,6 +2297,9 @@ nlohmann::json MoonrakerPrinterAgent::build_print_payload_locked() const
     const bool storage = has_storage.load() || !queries_free_space();
     payload["print"]["sdcard"] = storage;
     int home_flag = (storage ? DevStorage::HAS_SDCARD_NORMAL : DevStorage::NO_SDCARD) << 8;
+    // Every push also sets the filament level display from bit 7, so it has to stay on here.
+    if (reports_filament_level.load())
+        home_flag |= 1 << 7;
     if (status_cache.contains("toolhead") && status_cache["toolhead"].contains("homed_axes")) {
         std::string homed = status_cache["toolhead"]["homed_axes"].get<std::string>();
         if (homed.find('X') != std::string::npos)
@@ -2652,11 +2678,23 @@ void MoonrakerPrinterAgent::perform_connection_async(const std::string& dev_id, 
             dispatch_local_connect(ConnectStatusOk, dev_id, "0");
             dispatch_printer_connected(dev_id);
             BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent: connect_printer completed - dev_id=" << dev_id;
+            on_printer_connected(dev_id);
         }
     } else if (result != BAMBU_NETWORK_ERR_CANCELED) {
         // Orca todo: revist here, for now don't send error, this is set current MachineObject to null
         // dispatch_local_connect(ConnectStatusFailed, dev_id, error_msg);
     }
+}
+
+void MoonrakerPrinterAgent::fetch_filament_info_on_main(const std::string& dev_id)
+{
+    QueueOnMainFn queue_fn;
+    {
+        std::lock_guard<std::recursive_mutex> lock(state_mutex);
+        queue_fn = queue_on_main_fn;
+    }
+    if (queue_fn)
+        queue_fn([this, dev_id] { fetch_filament_info(dev_id); });
 }
 
 bool MoonrakerPrinterAgent::is_numeric(const std::string& value)

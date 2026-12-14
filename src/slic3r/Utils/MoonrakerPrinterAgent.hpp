@@ -3,6 +3,7 @@
 
 #include "IPrinterAgent.hpp"
 #include "bambu_networking.hpp"
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
 
 #include <functional>
 #include <chrono>
@@ -124,14 +125,18 @@ protected:
         std::string tray_info_idx;       // Filament ID (optional)
         int         bed_temp = 0;        // Optional
         int         nozzle_temp = 0;     // Optional
+        int         remain = -1;         // Filament left, 0..100; -1 when the printer does not report it
     };
 
     // Build ams JSON and call parser. An external spool, when given, becomes the printer's external
     // spool (vt_slot), so the print dialog can map filaments to it; without one the external spool is left as it is.
+    // `ams_type` picks how the device page draws each unit; an AMS-Lite unit shows no filament level.
     void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays,
-                           const AmsTrayData* external_spool = nullptr);
-    // Name shown for a filament unit, or empty for the AMS Lite name
+                           const AmsTrayData* external_spool = nullptr, DevAmsType ams_type = DevAmsType::AMS_LITE);
+    // Name shown for a filament unit, or empty for the default name of its `ams_type`
     virtual std::string ams_unit_name(int /*ams_id*/) const { return {}; }
+    // A slot reported its filament level, so status reports keep the level display on
+    std::atomic<bool> reports_filament_level{false};
     // Whether the printer answers Moonraker's /server/files/directory for the gcodes root.
     // A printer that accepts uploads without implementing the directory listing cannot
     // report free space, and must not be published as having no storage at all.
@@ -172,6 +177,21 @@ protected:
     // Map filament type to OrcaFilamentLibrary preset ID for AMS sync compatibility
     static std::string map_filament_type_to_generic_id(const std::string& filament_type);
 
+    // Moonraker answers a script only once it has run, so a script that moves filament needs a
+    // longer `timeout_max_s` than the default, or it is reported failed while still running.
+    void send_gcode_async(const std::string& dev_id, const std::string& gcode,
+                          std::function<void(bool)> on_result = {}, long timeout_max_s = 10) const;
+
+    // Reads the filament slots again on the main thread, since matching the slots to presets
+    // reads the preset bundle. Safe to call from any thread.
+    void fetch_filament_info_on_main(const std::string& dev_id);
+
+    // The raw reply for Moonraker's `box` printer object; empty when the printer has none.
+    std::string query_box_object() const;
+
+    // Called once the connection to the printer is up.
+    virtual void on_printer_connected(const std::string& /*dev_id*/) {}
+
 private:
     int handle_request(const std::string& dev_id, const std::string& json_str);
     int send_version_info(const std::string& dev_id);
@@ -190,8 +210,6 @@ private:
                               nlohmann::json&              status,
                               std::string&                 error,
                               const std::function<bool()>& cancelled) const;
-    void send_gcode_async(const std::string& dev_id, const std::string& gcode,
-                          std::function<void(bool)> on_result = {}) const;
 
     void announce_printhost_device();
     void dispatch_local_connect(int state, const std::string& dev_id, const std::string& msg);

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <string>
 #include <vector>
 
@@ -237,6 +238,75 @@ TEST_CASE("A third party spool matches its preset inside the printer vendor's bu
     CHECK(match(with_third_party, "Creality", "", "PLA") == "PLA-GENERIC");
 }
 
+namespace {
+
+// A /printer/objects/query?box reply holding `box`.
+std::string box_reply(const std::string& box)
+{
+    return R"({"result":{"status":{"box":)" + box + "}}}";
+}
+
+} // namespace
+
+TEST_CASE("Loading a K1 box slot homes, heats, selects the slot across the box chain and turns the nozzle off", "[CFS][Creality]")
+{
+    // Four slots per box, so slot C of the second box (both counted from 0 here) is T6.
+    const std::string gcode = CrealityPrintAgent::change_filament_gcode(true, 1, 2, 240);
+    CHECK(gcode.find("IF_NEED_HOME") != std::string::npos);
+    CHECK(gcode.find("M109 S240") != std::string::npos);
+    CHECK(gcode.find("T6") != std::string::npos);
+    CHECK(gcode.find("IF_NEED_HOME") < gcode.find("T6"));
+    CHECK(gcode.find("M109") < gcode.find("T6"));
+    CHECK(gcode.find("M104 S0") > gcode.find("T6"));
+    CHECK(gcode.find("M104 S0") != std::string::npos);
+}
+
+TEST_CASE("Unloading the K1 box hands the filament back to the box and turns the nozzle off", "[CFS][Creality]")
+{
+    const std::string gcode = CrealityPrintAgent::change_filament_gcode(false, 0, 255, 210);
+    CHECK(gcode.find("M109 S210") != std::string::npos);
+    CHECK(gcode.find("BOX_QUIT_MATERIAL") != std::string::npos);
+    CHECK(gcode.find("\nT") == std::string::npos); // no tool change line
+    CHECK(gcode.find("M104 S0") > gcode.find("BOX_QUIT_MATERIAL")); // nothing left in the nozzle to keep hot
+}
+
+TEST_CASE("A K1 box filament change with no known temperature uses the box's default", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::change_filament_gcode(true, 0, 0, -1).find("M109 S220") != std::string::npos);
+}
+
+TEST_CASE("Refreshing a K1 box slot addresses the box from 1 and the slot as a bit", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::refresh_slot_gcode(0, 0) == "BOX_INFO_REFRESH ADDR=1 NUM=1");
+    CHECK(CrealityPrintAgent::refresh_slot_gcode(1, 3) == "BOX_INFO_REFRESH ADDR=2 NUM=8");
+}
+
+TEST_CASE("A K1 box names the slot in the toolhead across the box chain", "[CFS][Creality]")
+{
+    // Each connected box reports its own feeding slot; slot C of box 2 is index 6.
+    const std::string response = box_reply(R"({"same_material":[],
+        "T1":{"state":"connect","filament":"None"},
+        "T2":{"state":"connect","filament":"C"},
+        "T3":{"state":"None","filament":"None"}})");
+    const auto loaded = CrealityPrintAgent::parse_loaded_slot(response);
+    REQUIRE(loaded.has_value());
+    CHECK(*loaded == 6);
+}
+
+TEST_CASE("A K1 box with nothing in the toolhead reports no loaded slot", "[CFS][Creality]")
+{
+    const auto loaded = CrealityPrintAgent::parse_loaded_slot(
+        box_reply(R"({"same_material":[],"T1":{"state":"connect","filament":"None"}})"));
+    REQUIRE(loaded.has_value());
+    CHECK(*loaded == -1);
+}
+
+TEST_CASE("A reply without a connected K1 box leaves the loaded slot unknown", "[CFS][Creality]")
+{
+    CHECK_FALSE(CrealityPrintAgent::parse_loaded_slot(box_reply(R"({"same_material":[]})")).has_value());
+    CHECK_FALSE(CrealityPrintAgent::parse_loaded_slot("").has_value());
+}
+
 TEST_CASE("A spool the printer cannot name matches no preset", "[CFS][Creality]")
 {
     CHECK(match(k2_stock_nozzle, "", "", "").empty());
@@ -275,6 +345,10 @@ TEST_CASE("The K2 CFS box response keeps a loaded spool the printer cannot name"
     CHECK(slots[2].vendor.empty());
     CHECK(slots[2].filament_type.empty());
     CHECK(slots[2].color_hex == "#592d31");
+    CHECK(slots[0].remain == 100);
+    CHECK(slots[1].remain == 58);
+    // Its 96% stands for 2.9 km of filament: a tag the firmware cannot name gives no usable level.
+    CHECK(slots[2].remain == -1);
 }
 
 TEST_CASE("The K2 CFS box response skips a slot that reports neither material nor colour", "[CFS][Creality]")
@@ -306,4 +380,47 @@ TEST_CASE("The K2 CFS box response reads a null or mistyped field as blank", "[C
     CHECK(slots[0].vendor.empty());
     CHECK(slots[0].brand_name.empty());
     CHECK(slots[0].filament_type == "PLA");
+}
+
+// Orca: the CFS reports what is left on each spool as "percent". DevAmsTray::remain defaults to
+// 0, so a slot whose box never reports a level has to arrive as -1 ("unknown") rather than 0,
+// which the AMS views would draw as an empty spool.
+TEST_CASE("A CFS slot keeps an unreported filament level unknown", "[CFS][Creality]")
+{
+    const std::string response = R"({"boxsInfo":{"materialBoxs":[{"id":1,"state":1,"type":0,"materials":[
+        {"id":0,"state":1,"vendor":"Creality","type":"PLA","name":"Hyper PLA","color":"#0FF0000","percent":85},
+        {"id":1,"state":1,"vendor":"Creality","type":"PETG","name":"CR-PETG","color":"#000FF00"},
+        {"id":2,"state":1,"vendor":"Creality","type":"ABS","name":"CR-ABS","color":"#00000FF","percent":null}
+    ]}]}})";
+
+    std::vector<CrealityPrintAgent::CFSSlot> slots;
+    int                                      box_count = 0;
+    std::string                              error;
+    REQUIRE(CrealityPrintAgent::parse_cfs_response(response, slots, box_count, error));
+    CHECK(error.empty());
+    CHECK(box_count == 1);
+    REQUIRE(slots.size() == 3);
+
+    CHECK(slots[0].remain == 85);
+    CHECK(slots[1].remain == -1);
+    CHECK(slots[2].remain == -1);
+}
+
+// The K1C and the K2 SE both report percent 100 for a spool holder that read no tag.
+TEST_CASE("A CFS slot with no RFID tag has no known filament level", "[CFS][Creality]")
+{
+    const std::string rfid = GENERATE("", "0", "00000");
+    CAPTURE(rfid);
+    const std::string response = R"({"boxsInfo":{"materialBoxs":[{"id":1,"state":1,"type":0,"materials":[
+        {"id":0,"state":2,"vendor":"Generic","type":"PLA","name":"Generic PLA","color":"#0FF0000","percent":100,"rfid":")" + rfid + R"("},
+        {"id":1,"state":2,"vendor":"Creality","type":"PLA","name":"Hyper PLA","color":"#00000FF","percent":13,"rfid":"01001"}
+    ]}]}})";
+
+    std::vector<CrealityPrintAgent::CFSSlot> slots;
+    int                                      box_count = 0;
+    std::string                              error;
+    REQUIRE(CrealityPrintAgent::parse_cfs_response(response, slots, box_count, error));
+    REQUIRE(slots.size() == 2);
+    CHECK(slots[0].remain == -1);
+    CHECK(slots[1].remain == 13);
 }
