@@ -62,6 +62,18 @@ public:
     // slots are read back.
     int command_ams_refresh_rfid(std::string dev_id, int ams_id, int slot_id, int sequence_id, bool lan_mode) override;
 
+    // The box's own Auto Refill groups, as the device page's filam_bak bit masks of slot indexes,
+    // from its `same_material` field: [[code, colour, ["T1A", "T1C"], type], ...].
+    static std::vector<int> refill_groups(const nlohmann::json& same_material);
+    // Adds to `print`, the status report the device page reads, the Auto Refill state of the
+    // Klipper `box` object. A box that does not report one is left out.
+    static void add_refill_status(const nlohmann::json& box, nlohmann::json& print);
+
+    // The boxConfig fields a device page settings command writes, or an empty object for any other
+    // command. "Insertion update" is the box's cAutoFeed and "Update on startup" its cSelfTest,
+    // both of which read the spools' tags.
+    static nlohmann::json box_config_fields(const nlohmann::json& print_cmd);
+
     // The script a K1-family box runs to load slot `slot_id` of box `ams_id` (both from 0), or to
     // unload whatever the toolhead holds when `load` is false. `nozzle_temp` is the temperature
     // the filament moves at; 0 or less takes the box's own default.
@@ -131,10 +143,13 @@ protected:
     void on_printer_connected(const std::string& dev_id) override;
     void add_status_objects(const std::set<std::string>& available, std::set<std::string>& subscribe) const override;
     void on_status_update(const std::string& dev_id, const nlohmann::json& updates) override;
+    void add_print_status(const nlohmann::json& status, nlohmann::json& print) const override;
 
 private:
     // Tells the device page which slot feeds the toolhead.
     void report_loaded_slot(int loaded_slot);
+    // Tells the device page how the box reads tags, from a boxConfig answer.
+    void report_box_config(const std::string& response);
 
     // Whether the last filament sync found a K1-family board's box, the only CFS this agent knows
     // how to command. Other boards may publish a `box` object too, but none has been tried.

@@ -172,6 +172,7 @@ private:
         }
 
         ws.text(true);
+        std::string command;
         // Reading also answers the client's close frame.
         for (bool first = true; !ec; first = false) {
             beast::flat_buffer message;
@@ -183,7 +184,9 @@ private:
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_messages.push_back({ws.got_text(), payload});
             }
-            const std::string slots = R"({"boxsInfo":{"materialBoxs":[]}})";
+            if (payload.find("boxConfig") != std::string::npos)
+                command = payload;
+            const std::string slots = command.empty() ? R"({"boxsInfo":{"materialBoxs":[]}})" : R"({"boxConfig":{"autoRefill":1}})";
             if (!m_file_lists.empty() && payload.find("reqGcodeFile") != std::string::npos) {
                 std::string file_list;
                 {
@@ -761,4 +764,30 @@ TEST_CASE("A printer without CFS support gets the plain start command", "[Creali
     const nlohmann::json& params = cmds[0]["params"];
     CHECK(params["opGcodeFile"] == "printprt:" + gcode_path);
     CHECK_FALSE(params.contains("enableSelfTest"));
+}
+
+TEST_CASE("A CFS setting is written to the box config and confirmed by its reply", "[CrealityPrint]")
+{
+    const bool enabled = GENERATE(true, false);
+    CAPTURE(enabled);
+
+    FakeCrealityPrinter printer(Behavior::Answers, "K1C");
+    const auto host = make_host(printer, 5s);
+
+    CHECK(host->set_box_config({{"autoRefill", enabled ? 1 : 0}}));
+    const std::vector<Message> messages = printer.messages();
+    REQUIRE(messages.size() == 2);
+    CHECK(messages[0].text);
+    CHECK(nlohmann::json::parse(messages[0].payload)
+          == nlohmann::json{{"method", "set"}, {"params", {{"boxConfig", {{"autoRefill", enabled ? 1 : 0}}}}}});
+}
+
+TEST_CASE("A CFS setting fails when the printer does not confirm it", "[CrealityPrint]")
+{
+    FakeCrealityPrinter printer(GENERATE(Behavior::SilentBeforeHandshake, Behavior::Silent), "K1C");
+    const auto host = make_host(printer, 200ms);
+    bool result     = true;
+
+    CHECK(finishes_within(printer, 3s, [&] { result = host->set_box_config({{"autoRefill", 1}}); }));
+    CHECK_FALSE(result);
 }
