@@ -51,12 +51,19 @@ public:
     // value: an F-code on the K2 platform, a literal name on K1-family.
     static bool model_supports_multi_color(const std::string& model);
     static std::string model_display_name(const std::string& model);
+    // Models whose CFS slots can be written back with modifyMaterial: the K2 family
+    // (K2 Plus F008, K2 Pro F012, K2 F021) and the K1 family.
+    static bool model_supports_cfs_write(const std::string& model);
+    bool        supports_cfs_write() const;
     // Sets *no_cfs when the printer reports that no CFS is connected and then lists no slots.
     std::string query_boxes_info(bool* no_cfs = nullptr) const;
     // The filaments the printer knows, each with its id, brand and name, as the retMaterials reply. Empty when it does not answer.
     std::string query_material_library() const;
     // Reads the model and, for a CFS-capable model, the CFS slots, without translating any text, so it is safe off the UI thread.
     CrealityPrinterInfo read_printer_info() const;
+    // Writes one CFS slot record (the "modifyMaterial" command Creality Print sends). The caller
+    // checks the result with query_boxes_info().
+    void modify_material(const nlohmann::json& material) const;
     std::string model_name() const;
     // The CFS settings: the "boxConfig" answer, or an empty string.
     std::string query_box_config() const;
