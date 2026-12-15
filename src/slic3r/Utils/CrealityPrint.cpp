@@ -508,6 +508,17 @@ std::string CrealityPrint::model_display_name(const std::string& model)
     return it != names.end() ? it->second : std::string{};
 }
 
+bool CrealityPrint::model_supports_cfs_write(const std::string& model)
+{
+    return model == "F008" || model == "F012" || model == "F021" || model.rfind("K1", 0) == 0;
+}
+
+bool CrealityPrint::supports_cfs_write() const
+{
+    query_model();
+    return model_supports_cfs_write(m_model);
+}
+
 bool CrealityPrint::supports_multi_color_print() const
 {
     query_model();
@@ -570,6 +581,14 @@ std::string CrealityPrint::ws_exchange(const std::string& method, const nlohmann
 }
 
 std::string CrealityPrint::query_material_library() const { return ws_exchange("get", {{"reqMaterials", 1}}, "retMaterials"); }
+
+void CrealityPrint::modify_material(const json& material) const
+{
+    // Not every firmware acknowledges the write, and some close the socket after it, so a missing
+    // reply is no failure here: the caller reads boxsInfo back instead.
+    const std::string reply = ws_exchange("set", {{"modifyMaterial", material}}, "modifyMaterial");
+    BOOST_LOG_TRIVIAL(info) << "CrealityPrint: modifyMaterial " << material.dump() << (reply.empty() ? " not acknowledged" : " acknowledged");
+}
 
 std::string CrealityPrint::query_box_config() const { return ws_exchange("get", {{"boxConfig", 1}}, "boxConfig"); }
 
