@@ -137,6 +137,8 @@ protected:
     virtual std::string ams_unit_name(int /*ams_id*/) const { return {}; }
     // Adds what the printer reports about a filament unit to its AMS payload entry
     virtual void add_ams_unit_status(int /*ams_id*/, nlohmann::json& /*ams_unit*/) const {}
+    // Another URL to try when Moonraker does not answer at `base_url`, or empty for none
+    virtual std::string alternative_base_url(const std::string& /*base_url*/) const { return {}; }
     // A slot reported its filament level, so status reports keep the level display on
     std::atomic<bool> reports_filament_level{false};
     // Whether the printer answers Moonraker's /server/files/directory for the gcodes root.
@@ -253,7 +255,7 @@ private:
 
     // Connection thread management
     void perform_connection_async(const std::string& dev_id,
-                                   const std::string& base_url,
+                                   std::string        base_url,
                                    const std::string& api_key,
                                    uint64_t generation);
 
