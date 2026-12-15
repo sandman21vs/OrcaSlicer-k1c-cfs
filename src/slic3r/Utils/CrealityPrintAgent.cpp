@@ -12,6 +12,8 @@
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
+#include "slic3r/GUI/DeviceCore/DevFilaAmsSetting.h"
+#include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 
@@ -32,6 +34,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 #include <utility>
 
@@ -425,6 +428,27 @@ void CrealityPrintAgent::name_slots_from_library(const std::string& library_resp
     }
 }
 
+std::vector<int> CrealityPrintAgent::refill_groups(const json& same_material)
+{
+    std::vector<int> groups;
+    if (!same_material.is_array())
+        return groups;
+
+    for (const json& material : same_material) {
+        if (!material.is_array() || material.size() < 3 || !material[2].is_array())
+            continue;
+
+        int group = 0;
+        for (const json& slot : material[2]) {
+            if (const int index = box_slot_index(slot); index >= 0)
+                group |= 1 << index;
+        }
+        if (group != 0)
+            groups.push_back(group);
+    }
+    return groups;
+}
+
 bool CrealityPrintAgent::box_update_changes_slots(const json& box_update, std::map<std::string, std::string>& seen)
 {
     if (!box_update.is_object())
@@ -465,6 +489,59 @@ void CrealityPrintAgent::on_status_update(const std::string& dev_id, const json&
     // without this app asking, so the slots are read again whenever the box reports it.
     if (updates.contains("box") && box_update_changes_slots(updates["box"], seen_box_fields))
         fetch_filament_info_on_main(dev_id);
+}
+
+void CrealityPrintAgent::add_print_status(const json& status, json& print) const
+{
+    if (can_command_box && status.contains("box"))
+        add_refill_status(status["box"], print);
+}
+
+void CrealityPrintAgent::add_refill_status(const json& box, json& print)
+{
+    if (!box.is_object() || !box.contains("auto_refill"))
+        return;
+
+    print["support_filament_backup"] = true;
+    if (box["auto_refill"].is_number() && box["auto_refill"].get<int>() != 0)
+        print["home_flag"] = print["home_flag"].get<int>() | (1 << 10);
+    if (box.contains("same_material"))
+        print["filam_bak"] = refill_groups(box["same_material"]);
+}
+
+json CrealityPrintAgent::box_config_fields(const json& print_cmd)
+{
+    json fields = json::object();
+    if (!print_cmd.is_object())
+        return fields;
+
+    const std::string command = safe_json_string(print_cmd, "command");
+    const auto        copy    = [&](const char* from, const char* to) {
+        if (const auto it = print_cmd.find(from); it != print_cmd.end() && it->is_boolean())
+            fields[to] = it->get<bool>() ? 1 : 0;
+    };
+    if (command == "print_option") {
+        copy("auto_switch_filament", "autoRefill");
+    } else if (command == "ams_user_setting") {
+        copy("tray_read_option", "cAutoFeed");
+        copy("startup_read_option", "cSelfTest");
+    }
+    return fields;
+}
+
+void CrealityPrintAgent::report_box_config(const std::string& response)
+{
+    auto*          dev_manager = GUI::wxGetApp().getDeviceManager();
+    MachineObject* obj         = dev_manager ? dev_manager->get_my_machine(device_info.dev_id) : nullptr;
+    const json     reply       = json::parse(response, nullptr, false);
+    if (!obj || reply.is_discarded() || !reply.contains("boxConfig") || !reply["boxConfig"].is_object())
+        return;
+
+    const json& config = reply["boxConfig"];
+    if (config.contains("cAutoFeed"))
+        obj->GetFilaSystem()->GetAmsSystemSetting().SetDetectOnInsertEnabled(safe_json_int(config, "cAutoFeed") != 0);
+    if (config.contains("cSelfTest"))
+        obj->GetFilaSystem()->GetAmsSystemSetting().SetDetectOnPowerupEnabled(safe_json_int(config, "cSelfTest") != 0);
 }
 
 void CrealityPrintAgent::report_loaded_slot(int loaded_slot)
@@ -705,6 +782,8 @@ bool CrealityPrintAgent::fetch_filament_info(std::string dev_id, FilamentSyncMod
     build_ams_payload(box_count, max_slots - 1, trays, nullptr, DevAmsType::AMS);
     if (loaded_slot)
         report_loaded_slot(*loaded_slot);
+    if (can_command_box)
+        report_box_config(host->query_box_config());
     return true;
 }
 
@@ -734,6 +813,16 @@ std::string CrealityPrintAgent::refresh_slot_gcode(int ams_id, int slot_id)
 int CrealityPrintAgent::send_message_to_printer(std::string dev_id, std::string json_str, int qos, int flag)
 {
     const json j = json::parse(json_str, nullptr, false);
+    if (const json fields = can_command_box && !j.is_discarded() && j.contains("print") ? box_config_fields(j["print"]) : json::object();
+        !fields.empty()) {
+        // The settings page calls this from the main thread.
+        std::thread([dev_ip = device_info.dev_ip, api_key = device_info.api_key, fields] {
+            if (!make_creality_host("http://" + dev_ip, api_key)->set_box_config(fields))
+                BOOST_LOG_TRIVIAL(warning) << "CrealityPrintAgent: the CFS did not confirm " << fields.dump();
+        }).detach();
+        return BAMBU_NETWORK_SUCCESS;
+    }
+
     if (!can_command_box || j.is_discarded() || !j.contains("print") || j["print"].value("command", "") != "ams_change_filament")
         return MoonrakerPrinterAgent::send_message_to_printer(std::move(dev_id), std::move(json_str), qos, flag);
 

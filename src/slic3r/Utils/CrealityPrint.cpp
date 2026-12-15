@@ -549,7 +549,7 @@ std::string CrealityPrint::query_boxes_info(bool* no_cfs) const
     }
 }
 
-std::string CrealityPrint::query_material_library() const
+std::string CrealityPrint::ws_exchange(const std::string& method, const nlohmann::json& params, const char* reply_key) const
 {
     try {
         net::io_context ioc;
@@ -558,15 +558,24 @@ std::string CrealityPrint::query_material_library() const
 
         const auto deadline = std::chrono::steady_clock::now() + ws_settings.slots_reply;
         beast::get_lowest_layer(ws).expires_at(deadline);
-        ws_send(ioc, ws, json{{"method", "get"}, {"params", {{"reqMaterials", 1}}}});
-        std::string result = ws_await_reply(ioc, ws, deadline, "retMaterials", [](const std::string&) { return true; });
+        ws_send(ioc, ws, json{{"method", method}, {"params", params}});
+        std::string reply = ws_await_reply(ioc, ws, deadline, reply_key, [](const std::string&) { return true; });
 
         ws_close(ioc, ws, ws_settings.close);
-        return result;
+        return reply;
     } catch (std::exception const& e) {
-        BOOST_LOG_TRIVIAL(error) << "CrealityPrint: Failed to query the material library: " << e.what();
+        BOOST_LOG_TRIVIAL(error) << "CrealityPrint: No " << reply_key << " reply: " << e.what();
         return {};
     }
+}
+
+std::string CrealityPrint::query_material_library() const { return ws_exchange("get", {{"reqMaterials", 1}}, "retMaterials"); }
+
+std::string CrealityPrint::query_box_config() const { return ws_exchange("get", {{"boxConfig", 1}}, "boxConfig"); }
+
+bool CrealityPrint::set_box_config(const nlohmann::json& fields) const
+{
+    return !ws_exchange("set", {{"boxConfig", fields}}, "boxConfig").empty();
 }
 
 // Uses a connection of its own, since the K1 SE closes its side after a reply. A failed connection is not caught: the start would

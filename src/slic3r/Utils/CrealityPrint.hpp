@@ -8,6 +8,7 @@
 #include <wx/string.h>
 #include <boost/optional.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "PrintHost.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -57,6 +58,11 @@ public:
     // Reads the model and, for a CFS-capable model, the CFS slots, without translating any text, so it is safe off the UI thread.
     CrealityPrinterInfo read_printer_info() const;
     std::string model_name() const;
+    // The CFS settings: the "boxConfig" answer, or an empty string.
+    std::string query_box_config() const;
+    // Writes `fields` to the CFS settings. The box keeps the fields left out. False when the
+    // printer did not confirm it.
+    bool set_box_config(const nlohmann::json& fields) const;
     // The WebSocket commands that start gcode_path, built from the send dialog's
     // extended_info (enableSelfTest and the colorMatch_<n> slot mapping).
     static std::vector<std::string> start_print_commands(bool                                      multi_color,
@@ -100,6 +106,8 @@ private:
     // The full path the printer lists remote_path at, or nothing when it does not list it. Throws when the printer cannot be reached.
     std::string query_listed_gcode(const std::string& remote_path) const;
     std::string safe_filename(const std::string& filename) const;
+    // Sends one WebSocket command and returns the first message holding reply_key, or nothing when none arrives in time.
+    std::string ws_exchange(const std::string& method, const nlohmann::json& params, const char* reply_key) const;
     void query_model() const;
     // Reads /info and caches the model. When msg is not null, it gets a translated error, or on Windows the resolved address.
     bool probe_info(wxString* msg) const;
