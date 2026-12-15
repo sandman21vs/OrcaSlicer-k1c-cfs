@@ -52,6 +52,8 @@ public:
     static std::string model_display_name(const std::string& model);
     // Sets *no_cfs when the printer reports that no CFS is connected and then lists no slots.
     std::string query_boxes_info(bool* no_cfs = nullptr) const;
+    // The filaments the printer knows, each with its id, brand and name, as the retMaterials reply. Empty when it does not answer.
+    std::string query_material_library() const;
     // Reads the model and, for a CFS-capable model, the CFS slots, without translating any text, so it is safe off the UI thread.
     CrealityPrinterInfo read_printer_info() const;
     std::string model_name() const;
