@@ -7103,13 +7103,32 @@ static wxString _get_tips(MachineObject* obj_)
     return tips;
 }
 
-// ORCA printer preview icons of a combo box item, BL-P001 when the printer type has none
+// ORCA the image of a printer type: the previews in images/ are all Bambu's, so a printer of another
+// brand shows the cover its vendor profile ships
+static std::string _get_printer_image(const std::string& printer_type)
+{
+    for (const auto& [vendor_id, vendor] : wxGetApp().preset_bundle->vendors) {
+        if (vendor_id == "BBL")
+            continue;
+        for (const auto& model : vendor.models) {
+            if (model.model_id != printer_type)
+                continue;
+            fs::path cover = fs::path(resources_dir()) / "profiles" / vendor_id / (model.name + "_cover.png");
+            if (fs::exists(cover))
+                return cover.make_preferred().string();
+        }
+    }
+    return "printer_preview_" + printer_type;
+}
+
+// ORCA preview icons of a combo box item, a placeholder when the printer type has no image
 static void _set_printer_icons(DropDown::Item& item, const std::string& printer_type, wxWindow* win)
 {
     try
     {
-        item.icon          = create_scaled_bitmap("printer_preview_" + printer_type, win, 32);
-        item.icon_textctrl = create_scaled_bitmap("printer_preview_" + printer_type, win, 52);
+        const std::string image = _get_printer_image(printer_type);
+        item.icon          = create_scaled_bitmap(image, win, 32);
+        item.icon_textctrl = create_scaled_bitmap(image, win, 52);
     }
     catch (const std::exception&)
     {   // use placeholder image for all brands when printer cover not found
