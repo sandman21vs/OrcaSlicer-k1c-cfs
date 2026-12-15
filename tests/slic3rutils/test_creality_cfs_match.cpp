@@ -589,3 +589,57 @@ TEST_CASE("The device page's CFS settings map onto the box config", "[CFS][Creal
     CHECK(CrealityPrintAgent::box_config_fields({{"command", "print_option"}, {"sound_enable", true}}).empty());
     CHECK(CrealityPrintAgent::box_config_fields({{"command", "ams_change_filament"}}).empty());
 }
+
+TEST_CASE("A box's humidity falls in the level of its band", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::humidity_level(19.) == 5);
+    CHECK(CrealityPrintAgent::humidity_level(29.) == 4);
+    CHECK(CrealityPrintAgent::humidity_level(59.) == 3);
+    CHECK(CrealityPrintAgent::humidity_level(79.) == 2);
+    CHECK(CrealityPrintAgent::humidity_level(80.) == 1);
+}
+
+TEST_CASE("Each CFS box reports its temperature and humidity in AMS order", "[CFS][Creality]")
+{
+    const auto climates = CrealityPrintAgent::box_climates(R"({"boxsInfo":{"materialBoxs":[
+        {"id":0,"state":0,"type":1},
+        {"id":1,"state":1,"type":0,"temp":26.0,"humidity":29.0},
+        {"id":2,"state":1,"type":0,"temp":25.0,"humidity":0}]}})");
+    REQUIRE(climates.size() == 2);
+    CHECK(climates[0]["humidity"] == "4");
+    CHECK(climates[0]["humidity_raw"] == "29");
+    CHECK(std::stof(climates[0]["temp"].get<std::string>()) == 26.f);
+    CHECK_FALSE(climates[1].contains("humidity"));
+    CHECK_FALSE(climates[1].contains("humidity_raw"));
+}
+
+TEST_CASE("A K1 box update asks for the slots only when its humidity changes level", "[CFS][Creality]")
+{
+    std::map<std::string, std::string> seen;
+    CrealityPrintAgent::box_update_changes_slots(nlohmann::json::parse(R"({"T1":{"dry_and_humidity":"29"}})"), seen);
+    CHECK_FALSE(CrealityPrintAgent::box_update_changes_slots(nlohmann::json::parse(R"({"T1":{"dry_and_humidity":"30"}})"), seen));
+    CHECK(CrealityPrintAgent::box_update_changes_slots(nlohmann::json::parse(R"({"T1":{"dry_and_humidity":"41"}})"), seen));
+    CHECK_FALSE(CrealityPrintAgent::box_update_changes_slots(nlohmann::json::parse(R"({"T2":{"dry_and_humidity":"None"}})"), seen));
+}
+
+TEST_CASE("A printer error is read from its console line", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::printer_error_text(R"(!! {"code":"key843", "msg":"rfid is error, get rfid: busy", "values": [1, "B"]})")
+          == "key843: rfid is error, get rfid: busy");
+    CHECK(CrealityPrintAgent::printer_error_text("!! Must home axis first") == "Must home axis first");
+}
+
+TEST_CASE("Console lines that are not errors show nothing", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::printer_error_text(R"(!! {"code":"key61, "msg":"Unknown command:SET_HOTEND_FAN", "values": ["SET_HOTEND_FAN VALUE=1"]})").empty());
+    CHECK(CrealityPrintAgent::printer_error_text("// Extruder not hot enough").empty());
+    CHECK(CrealityPrintAgent::printer_error_text("!!").empty());
+}
+
+TEST_CASE("The notice on a printer's screen comes from its status report", "[CFS][Creality]")
+{
+    CHECK(CrealityPrintAgent::printer_notice(R"({"err":{"errcode":500,"key":2069},"nozzleTemp":"26"})") == 2069);
+    CHECK(CrealityPrintAgent::printer_notice(R"({"err":{"errcode":0,"key":0}})") == 0);
+    CHECK(CrealityPrintAgent::printer_notice(R"({"nozzleTemp":"26"})") == -1);
+    CHECK(CrealityPrintAgent::printer_notice("") == -1);
+}

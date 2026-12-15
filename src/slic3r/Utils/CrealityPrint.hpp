@@ -55,6 +55,8 @@ public:
     // (K2 Plus F008, K2 Pro F012, K2 F021) and the K1 family.
     static bool model_supports_cfs_write(const std::string& model);
     bool        supports_cfs_write() const;
+    // The printer's status report, sent on every new connection, whose `err` field is the notice on its screen.
+    std::string query_printer_status() const;
     // Sets *no_cfs when the printer reports that no CFS is connected and then lists no slots.
     std::string query_boxes_info(bool* no_cfs = nullptr) const;
     // The filaments the printer knows, each with its id, brand and name, as the retMaterials reply. Empty when it does not answer.

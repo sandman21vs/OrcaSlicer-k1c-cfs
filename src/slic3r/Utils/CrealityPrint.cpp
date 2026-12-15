@@ -580,6 +580,15 @@ std::string CrealityPrint::ws_exchange(const std::string& method, const nlohmann
     }
 }
 
+std::string CrealityPrint::query_printer_status() const
+{
+    // Short deadlines, since this is asked again and again and closing the app waits for it
+    CrealityPrint quick(*this);
+    quick.ws_settings.connect     = std::chrono::seconds(2);
+    quick.ws_settings.slots_reply = std::chrono::seconds(3);
+    return quick.ws_exchange("get", {{"boxConfig", 1}}, "\"err\"");
+}
+
 std::string CrealityPrint::query_material_library() const { return ws_exchange("get", {{"reqMaterials", 1}}, "retMaterials"); }
 
 void CrealityPrint::modify_material(const json& material) const
